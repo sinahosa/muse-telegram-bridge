@@ -1,0 +1,11 @@
+config.json
+queue/
+state.json
+heartbeat
+daemon.log
+daemon.log.1
+daemon.lock
+hook-state/
+outbox/
+*.jsonl
+__pycache__/
