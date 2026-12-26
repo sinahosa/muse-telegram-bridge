@@ -23,10 +23,10 @@ if [ "$count" -gt 0 ]; then
   exit 0
 fi
 
-throttled() { # $1=stamp name; wake at most once per 30 min per condition
-  local stamp="$STATE_DIR/$1" last=0
+throttled() { # $1=stamp name, $2=min secs between wakes for this condition
+  local stamp="$STATE_DIR/$1" last=0 interval="${2:-1800}"
   [ -f "$stamp" ] && last=$(cat "$stamp" 2>/dev/null || echo 0)
-  if [ $((now - last)) -ge 1800 ]; then
+  if [ $((now - last)) -ge "$interval" ]; then
     echo "$now" > "$stamp"
     return 1  # not throttled
   fi
@@ -37,7 +37,7 @@ hb=0
 [ -f "$BASE/heartbeat" ] && hb=$(cat "$BASE/heartbeat" 2>/dev/null || echo 0)
 case "$hb" in ''|*[!0-9]*) hb=0;; esac
 if [ $((now - hb)) -gt 180 ]; then
-  if ! throttled heartbeat_wake; then
+  if ! throttled heartbeat_wake 240; then
     wake "telegram_daemon_stale" "{\"heartbeat_age_secs\":$((now - hb))}"
     exit 0
   fi

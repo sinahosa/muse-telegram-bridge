@@ -31,7 +31,7 @@ You ◀─Telegram── daemon.py ◀──queue/replies/<id>.json── worker
 - A lightweight hook script checks the queue every 5 seconds. Empty queue
   and fresh heartbeat → silent, no agent wakes, no quota spent. A request
   file → wake the worker. A heartbeat older than 3 minutes → wake the
-  worker once per 30 minutes to relaunch the daemon (recovery after the
+  worker at most once per 4 minutes to relaunch the daemon (recovery after the
   VM/process dies). A reply parked in `queue/failed/` → wake once to
   report it.
 - The worker agent claims requests (`requests/` → `processing/`), answers,
