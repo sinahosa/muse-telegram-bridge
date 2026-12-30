@@ -9,3 +9,6 @@ hook-state/
 outbox/
 *.jsonl
 __pycache__/
+media/
+status-done/
+history.jsonl

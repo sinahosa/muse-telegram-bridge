@@ -11,11 +11,9 @@ TMP = tempfile.mkdtemp(prefix="tg-bridge-test-")
 os.environ["TG_BRIDGE_DIR"] = TMP
 os.environ["TG_BRIDGE_DRY_RUN"] = "1"
 os.environ["TG_ALLOWED_CHAT_ID"] = "424242"
-_legacy = os.path.join(TMP, "legacy-state.json")
-with open(_legacy, "w") as fh:
-    json.dump({"last_update_id": 324592744}, fh)
-os.environ["TG_LEGACY_STATE"] = _legacy
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ["TG_LEGACY_STATE"] = os.path.expanduser(
+    "~/workspace/goals/goal-7/hidden_files/telegram-state.json")
+sys.path.insert(0, os.path.expanduser("~/workspace/telegram-bridge"))
 import daemon  # noqa: E402
 
 for path in [daemon.BASE, daemon.QUEUE, *daemon.DIRS.values()]:
@@ -34,7 +32,7 @@ def check(name, cond):
 state = daemon.load_state()
 check("offset seeded from legacy state", state["offset"] == 324592745)
 
-# Allowlist: owner private chat queued; other chat / group ignored
+# Allowlist: Sina private chat queued; other chat / group ignored
 sina = {"update_id": 900001, "message": {"message_id": 1, "date": 1,
         "chat": {"id": daemon.ALLOWED_CHAT_ID, "type": "private"},
         "text": "سلام"}}
@@ -43,7 +41,7 @@ other = {"update_id": 900002, "message": {"message_id": 2, "date": 1,
 group = {"update_id": 900003, "message": {"message_id": 3, "date": 1,
          "chat": {"id": daemon.ALLOWED_CHAT_ID, "type": "group"},
          "text": "hi"}}
-check("owner message queued", daemon.handle_update(sina) is True)
+check("sina message queued", daemon.handle_update(sina) is True)
 check("other chat ignored", daemon.handle_update(other) is False)
 check("group ignored", daemon.handle_update(group) is False)
 
@@ -59,12 +57,91 @@ with open(req) as fh:
 check("no tmp leftovers",
       not [n for n in os.listdir(daemon.DIRS["requests"]) if ".tmp" in n])
 
-# Non-text from owner queued as non_text (media is v2)
+# Photo from Sina: largest size downloaded (mock), queued with media_path
+sent_calls = []
+
+
+def mock_call(method, payload=None, timeout=35):
+    sent_calls.append((method, payload))
+    return {"ok": True, "result": {"message_id": 555}}
+
+
+def mock_download(file_id, dest, call=None):
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    with open(dest, "wb") as fh:
+        fh.write(b"\xff\xd8fake-jpeg")
+    return dest
+
+
 photo = {"update_id": 900004, "message": {"message_id": 4, "date": 1,
          "chat": {"id": daemon.ALLOWED_CHAT_ID, "type": "private"},
-         "photo": [{"file_id": "x"}]}}
-check("non-text queued", daemon.handle_update(photo) is True)
+         "caption": "این چیه؟",
+         "photo": [{"file_id": "small"}, {"file_id": "big", "width": 800}]}}
+check("photo queued", daemon.handle_update(
+    photo, call=mock_call, download=mock_download) is True)
 with open(os.path.join(daemon.DIRS["requests"], "900004.json")) as fh:
+    entry = json.load(fh)
+check("photo kind", entry["kind"] == "photo")
+check("photo media_path exists",
+      entry["media_path"].endswith("900004-photo.jpg")
+      and os.path.exists(entry["media_path"]))
+check("photo caption is text", entry["text"] == "این چیه؟")
+check("photo placeholder recorded", entry["placeholder_message_id"] == 555)
+check("status message sent first",
+      sent_calls and sent_calls[0][0] == "sendMessage")
+
+# Voice from Sina: downloaded and queued as voice
+voice = {"update_id": 900005, "message": {"message_id": 5, "date": 1,
+         "chat": {"id": daemon.ALLOWED_CHAT_ID, "type": "private"},
+         "voice": {"file_id": "v1", "duration": 3}}}
+check("voice queued", daemon.handle_update(
+    voice, call=mock_call, download=mock_download) is True)
+with open(os.path.join(daemon.DIRS["requests"], "900005.json")) as fh:
+    entry = json.load(fh)
+check("voice kind + path", entry["kind"] == "voice"
+      and entry["media_path"].endswith("900005-voice.oga"))
+
+# Media download failure: not queued, placeholder edited to the error
+def bad_download(file_id, dest, call=None):
+    raise OSError("network down")
+
+
+sent_calls.clear()
+photo2 = {"update_id": 900006, "message": {"message_id": 6, "date": 1,
+          "chat": {"id": daemon.ALLOWED_CHAT_ID, "type": "private"},
+          "photo": [{"file_id": "big"}]}}
+check("failed download not queued", daemon.handle_update(
+    photo2, call=mock_call, download=bad_download) is False)
+check("failed download error edited in",
+      any(m == "editMessageText" for m, _ in sent_calls))
+
+# Fixed commands: answered by daemon, never queued
+for cmd in ("/ping", "/status", "/help", "/start"):
+    sent_calls.clear()
+    upd = {"update_id": 900100 + len(cmd), "message": {
+        "message_id": 7, "date": 1,
+        "chat": {"id": daemon.ALLOWED_CHAT_ID, "type": "private"},
+        "text": cmd}}
+    check(f"fixed {cmd} not queued",
+          daemon.handle_update(upd, call=mock_call) is False)
+    check(f"fixed {cmd} answered",
+          len(sent_calls) == 1 and sent_calls[0][0] == "sendMessage"
+          and sent_calls[0][1]["chat_id"] == daemon.ALLOWED_CHAT_ID)
+
+# Fixed command from a stranger: silence
+sent_calls.clear()
+stranger = {"update_id": 900120, "message": {"message_id": 8, "date": 1,
+            "chat": {"id": 999, "type": "private"}, "text": "/ping"}}
+check("stranger /ping ignored",
+      daemon.handle_update(stranger, call=mock_call) is False
+      and sent_calls == [])
+
+# Unsupported non-text still queued as non_text (compat)
+sticker = {"update_id": 900007, "message": {"message_id": 9, "date": 1,
+           "chat": {"id": daemon.ALLOWED_CHAT_ID, "type": "private"},
+           "sticker": {"file_id": "s"}}}
+check("non-text queued", daemon.handle_update(sticker) is True)
+with open(os.path.join(daemon.DIRS["requests"], "900007.json")) as fh:
     check("non-text kind", json.load(fh)["kind"] == "non_text")
 
 # Sender dry-run: valid reply -> sent/ with dry_run marker, no API call
@@ -122,6 +199,60 @@ check("mock send succeeds",
       daemon.send_reply_file(retry_path, call=ok_call) == "sent")
 with open(os.path.join(daemon.DIRS["sent"], "900010.json")) as fh:
     check("sent message id recorded", json.load(fh)["sent_message_id"] == 777)
+
+# Reply edits the staged status message into the answer
+edit_calls = []
+
+
+def edit_call(method, payload=None, timeout=35):
+    edit_calls.append((method, payload))
+    return {"ok": True, "result": {"message_id": payload["message_id"]}}
+
+
+reply2 = os.path.join(daemon.DIRS["replies"], "900004.json")
+daemon.atomic_write_json(reply2, {"chat_id": daemon.ALLOWED_CHAT_ID,
+                                  "text": "یه عکس تسته"})
+check("reply edits placeholder",
+      daemon.send_reply_file(reply2, call=edit_call) == "sent")
+check("edit targeted placeholder 555",
+      edit_calls[0][0] == "editMessageText"
+      and edit_calls[0][1]["message_id"] == 555
+      and edit_calls[0][1]["text"] == "یه عکس تسته")
+check("status-done marker written", daemon._status_finished(900004))
+
+# Edit refused -> falls back to a fresh sendMessage
+fallback_calls = []
+
+
+def edit_fail_call(method, payload=None, timeout=35):
+    fallback_calls.append(method)
+    if method == "editMessageText":
+        return {"ok": False, "description": "message to edit not found"}
+    return {"ok": True, "result": {"message_id": 888}}
+
+
+reply3 = os.path.join(daemon.DIRS["replies"], "900005.json")
+daemon.atomic_write_json(reply3, {"chat_id": daemon.ALLOWED_CHAT_ID,
+                                  "text": "ویست رو شنیدم"})
+check("edit failure falls back to send",
+      daemon.send_reply_file(reply3, call=edit_fail_call) == "sent")
+check("fallback order", fallback_calls == ["editMessageText", "sendMessage"])
+
+# History: exchanges appended for the hook's last-6 payload
+with open(daemon.HISTORY_FILE, encoding="utf-8") as fh:
+    history = [json.loads(line) for line in fh if line.strip()]
+check("history has photo exchange",
+      any(h["update_id"] == 900004 and h["reply_text"] == "یه عکس تسته"
+          and h["text"] == "این چیه؟" for h in history))
+check("history has voice exchange",
+      any(h["update_id"] == 900005 for h in history))
+
+# Sent reply closes the claimed request itself: no stale-processing
+# recovery can requeue an already-answered message for a duplicate.
+check("answered request moved to done",
+      os.path.exists(os.path.join(daemon.DIRS["done"], "900004.json"))
+      and not os.path.exists(
+          os.path.join(daemon.DIRS["processing"], "900004.json")))
 
 print(f"\n{len(failures)} failures; tmp={TMP}")
 raise SystemExit(1 if failures else 0)

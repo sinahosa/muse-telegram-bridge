@@ -23,20 +23,31 @@ You ──Telegram──▶ daemon.py ──queue/requests/<id>.json──▶ ho
 You ◀─Telegram── daemon.py ◀──queue/replies/<id>.json── worker agent
 ```
 
-- `daemon.py` long-polls `getUpdates` (20 s), queues text messages from
+- `daemon.py` long-polls `getUpdates` (20 s), queues messages from
   **one** recorded private chat as atomic files (`0700` dirs / `0600`
   files), dedupes by `update_id`, persists its offset, and sends reply
   files the worker drops in `queue/replies/`. It writes a heartbeat file
-  only after a successful poll.
+  only after a successful poll. Fixed commands (`/ping`, `/status`,
+  `/help`, `/start`) are answered by the daemon itself, no model call.
+  For ordinary messages it first sends a staged status message
+  ("thinking… → checking… → writing…", edited every few seconds) and
+  finally edits that same message into the reply. Photos and voice
+  notes are downloaded into `media/` (20 MB cap, `0600`) and queued
+  with `kind` + `media_path`. Every exchange is appended to
+  `history.jsonl`.
 - A lightweight hook script checks the queue every 5 seconds. Empty queue
   and fresh heartbeat → silent, no agent wakes, no quota spent. A request
-  file → wake the worker. A heartbeat older than 3 minutes → wake the
+  file → wake the worker, with the pending messages and the last 6
+  exchanges in the wake payload. A heartbeat older than 2 minutes → wake the
   worker at most once per 4 minutes to relaunch the daemon (recovery after the
   VM/process dies). A reply parked in `queue/failed/` → wake once to
   report it.
 - The worker agent claims requests (`requests/` → `processing/`), answers,
-  writes `queue/replies/<update_id>.json`, and moves the request to
-  `queue/done/`. See `worker-prompt.example.md`.
+  and writes `queue/replies/<update_id>.json`. After a successful send the
+  daemon itself moves the request to `queue/done/`, and the hook's
+  stale-processing recovery never requeues a request whose reply already
+  went out — an answered message cannot be answered twice. See
+  `worker-prompt.example.md`.
 
 ## Security model
 
@@ -50,9 +61,12 @@ You ◀─Telegram── daemon.py ◀──queue/replies/<id>.json── worker
   queued; every other chat (including groups) is ignored while the offset
   still advances. Replies are validated against the same ID before
   sending; anything else is parked in `queue/failed/` unsent.
-- **Small blast radius.** Text in/out only. No delete/edit/pin/forward
-  actions, no nonstandard rich-message API, no bot-menu changes. Poison
-  reply files are isolated instead of blocking the queue.
+- **Small blast radius.** Text, photo and voice in; text out.
+  `editMessageText` is used only on the bridge's own status message.
+  No delete/pin/forward actions, no nonstandard rich-message API, no
+  bot-menu changes. Media downloads are size-capped, redirect-free, and
+  the `getFile` path is validated before use. Poison reply files are
+  isolated instead of blocking the queue.
 - **Plaintext queue.** Request/reply files are plaintext on disk by
   design (that is the queue). Permissions are restrictive; prune
   `queue/done/` and `queue/sent/` periodically and keep backups encrypted.
@@ -95,7 +109,7 @@ heartbeat stops advancing, which is how the hook notices.
 ## Recovery and its limits
 
 The daemon is a plain detached process; it does not survive VM
-replacement. Recovery is the hook: within ~3 minutes of the heartbeat
+replacement. Recovery is the hook: within ~2 minutes of the heartbeat
 going stale it wakes the worker agent, which relaunches the daemon from
 an environment with egress access and verifies the heartbeat. Messages
 sent meanwhile wait on Telegram's servers and are delivered against the
@@ -113,10 +127,11 @@ never run both pollers at once.
 | `TG_LEGACY_STATE` | launch env | Optional old state file with `last_update_id` to seed the offset on first run |
 | `TG_BRIDGE_DRY_RUN=1` | launch env | Sender writes `sent/` with a `dry_run` marker instead of calling the API (tests) |
 
-## Limitations (v1)
+## Limitations (v2)
 
-- Text only; photos/voice/files are queued as `kind: "non_text"` so the
-  worker can ask for text. Media is future work.
+- Replies are text-only (no sending photos/voice yet); other file types
+  are queued as `kind: "non_text"` so the worker can ask for text.
+- No groups or multi-model routing.
 - One owner, one chat, one bot. No groups, no multi-user.
 - Reply latency is hook interval (5 s) + agent wake time, not zero.
 - Queue and transcript files are plaintext; protect the directory.
@@ -130,8 +145,11 @@ python3 tests/test_bridge.py
 ```
 
 Covers offset seeding, allowlist rejection (other chat, group), dedupe,
-atomic writes and permissions, non-text queueing, dry-run sending, poison
-replies, and send retry/success against a mock.
+atomic writes and permissions, photo/voice download and queueing, failed
+downloads, fixed commands, staged-status placeholder editing with
+fallback, history appends, answered-request closing (no duplicate
+requeue), non-text queueing, dry-run sending, poison replies, and send
+retry/success against a mock. 47 checks, all offline.
 
 ## License
 
